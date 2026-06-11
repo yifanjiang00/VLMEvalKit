@@ -27,6 +27,8 @@ class Qwen2VLPromptMixin:
         from vlmeval.dataset import DATASET_TYPE
         dataset_type = DATASET_TYPE(dataset, default=None)
 
+        if self._use_raw_prompt(dataset):
+            return True
         if not self._use_custom_prompt:
             return False
         if dataset in {'MMMU_DEV_VAL', 'MMMU_TEST'}:
@@ -47,6 +49,13 @@ class Qwen2VLPromptMixin:
         if dataset in {'MMMU_DEV_VAL', 'MMMU_TEST'}:
             return self._build_mmmu_prompt(line, dataset)
         dataset_type = DATASET_TYPE(dataset, default=None)
+        if self._use_raw_prompt(dataset):
+            if dataset_type == 'MCQ':
+                return self._build_raw_mcq_prompt(line, dataset)
+            if dataset_type == 'VQA':
+                if self._is_chartqapro_dataset(dataset):
+                    return self._build_chartqapro_sot_prompt(line, dataset)
+                return self._build_raw_vqa_prompt(line, dataset)
         if dataset_type == 'MCQ':
             return self._build_mcq_prompt(line, dataset)
         if dataset_type == 'Y/N':
@@ -54,6 +63,28 @@ class Qwen2VLPromptMixin:
         if dataset_type == 'VQA':
             return self._build_vqa_prompt(line, dataset)
         raise ValueError(f'Unsupported dataset: {dataset}')
+
+    def _use_raw_prompt(self, dataset: str) -> bool:
+        return (
+            dataset in getattr(self, 'raw_prompt_datasets', set())
+            or self._use_docvqa_raw_prompt(dataset)
+            or self._use_chartqapro_raw_prompt(dataset)
+        )
+
+    def _use_docvqa_raw_prompt(self, dataset: str) -> bool:
+        return (
+            dataset in {'DocVQA_VAL', 'DocVQA_TEST'}
+            and (getattr(self, 'docvqa_raw_prompt', False) or getattr(self, 'sot_crop_tool', False))
+        )
+
+    def _use_chartqapro_raw_prompt(self, dataset: str) -> bool:
+        return (
+            self._is_chartqapro_dataset(dataset)
+            and (getattr(self, 'chartqapro_raw_prompt', False) or getattr(self, 'sot_crop_tool', False))
+        )
+
+    def _is_chartqapro_dataset(self, dataset: str) -> bool:
+        return dataset in {'ChartQAPro', 'ChartQAPro_CoT', 'ChartQAPro_PoT'}
 
     def _build_mmmu_prompt(self, line, dataset: str) -> list[dict[str, str]]:
         """change the prompt for MMMU dataset: keep all images at beginning."""
@@ -90,9 +121,9 @@ class Qwen2VLPromptMixin:
         MCQ_CN_PROMPT = '请直接回答选项字母。'
         MCQ_EN_PROMPT = 'Please select the correct answer from the options above.'
 
-        import string
-
-        import pandas as pd
+        msgs = self._build_raw_mcq_prompt(line, dataset)
+        assert msgs[-1]['type'] == 'text'
+        prompt = msgs[-1]['value']
 
         def cn_string(s):
             import re
@@ -100,6 +131,16 @@ class Qwen2VLPromptMixin:
             if re.search('[\u4e00-\u9fff]', s):
                 return True
             return False
+
+        if 'Options:\n' in prompt:
+            msgs[-1]['value'] += MCQ_CN_PROMPT if cn_string(prompt) else MCQ_EN_PROMPT
+        return msgs
+
+    def _build_raw_mcq_prompt(self, line, dataset: str) -> list[dict[str, str]]:
+        """Use only sample-provided MCQ content, preserving hint/options without answer-format instructions."""
+        import string
+
+        import pandas as pd
 
         tgt_path = self.dump_image(line, dataset)
         question = line['question']
@@ -114,7 +155,6 @@ class Qwen2VLPromptMixin:
         prompt += f'Question: {question}\n'
         if len(options):
             prompt += options_prompt
-            prompt += MCQ_CN_PROMPT if cn_string(prompt) else MCQ_EN_PROMPT
         prompt = prompt.rstrip()
         msgs = []
         if isinstance(tgt_path, list):
@@ -144,6 +184,13 @@ class Qwen2VLPromptMixin:
         """change the prompt for VQA dataset:"""
         VQA_PROMPT = '\nPlease try to answer the question with short words or phrases if possible.'
 
+        msgs = self._build_raw_vqa_prompt(line, dataset)
+        assert msgs[-1]['type'] == 'text'
+        msgs[-1]['value'] += VQA_PROMPT
+        return msgs
+
+    def _build_raw_vqa_prompt(self, line, dataset: str) -> list[dict[str, str]]:
+        """Use the raw VQA question; the model's system prompt controls answer format."""
         tgt_path = self.dump_image(line, dataset)
         question = line['question']
         msgs = []
@@ -152,6 +199,27 @@ class Qwen2VLPromptMixin:
         else:
             msgs = [dict(type='image', value=tgt_path)]
         msgs.append(dict(type='text', value=question))
-        assert msgs[-1]['type'] == 'text'
-        msgs[-1]['value'] += VQA_PROMPT
+        return msgs
+
+    def _build_chartqapro_sot_prompt(self, line, dataset: str) -> list[dict[str, str]]:
+        """Use the raw ChartQAPro question; the model's system prompt controls answer format."""
+        import ast
+
+        tgt_path = self.dump_image(line, dataset)
+        question = ast.literal_eval(line['question'])
+        paragraph = line.get('paragraph', '')
+        if paragraph != paragraph:
+            paragraph = ''
+        assert isinstance(question, list) and len(question) >= 1
+
+        prompt = str(question[-1])
+
+        msgs = []
+        if isinstance(tgt_path, list):
+            msgs.extend([dict(type='image', value=p) for p in tgt_path])
+        else:
+            msgs = [dict(type='image', value=tgt_path)]
+        if paragraph:
+            msgs.append(dict(type='text', value=paragraph))
+        msgs.append(dict(type='text', value=prompt))
         return msgs

@@ -11,6 +11,7 @@ from vlmeval.config import supported_VLM
 from vlmeval.smp import (dump, get_logger, get_pred_file_format, get_pred_file_path,
                          get_rank_and_world_size, load)
 from vlmeval.utils import track_progress_rich
+from vlmeval.utils.prediction_postprocess import postprocess_prediction_frame
 
 logger = get_logger(__name__)
 FAIL_MSG = 'Failed to obtain answer via API.'
@@ -279,6 +280,9 @@ def infer_data_job(
                 data['extra_records'] = [data_all[x]['extra_records'] for x in data['index']]
             else:
                 data['prediction'] = [str(data_all[x]) for x in data['index']]
+        data, changed = postprocess_prediction_frame(data, model_name)
+        if changed:
+            logger.info(f'Extracted Final answer predictions for {model_name} x {dataset_name}.')
         if 'image' in data:
             data.pop('image')
 

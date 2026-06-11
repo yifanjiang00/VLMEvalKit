@@ -12,6 +12,7 @@ from tqdm import tqdm
 from vlmeval.config import supported_VLM
 from vlmeval.smp import dump, get_pred_file_path, get_rank_and_world_size, load
 from vlmeval.utils import track_progress_rich
+from vlmeval.utils.prediction_postprocess import postprocess_prediction_frame
 
 FAIL_MSG = 'Failed to obtain answer via API.'
 
@@ -288,6 +289,7 @@ def infer_data_job_video(model,
             for x in meta['index']:
                 assert x in data_all
             meta['prediction'] = [str(data_all[x]) for x in meta['index']]
+            meta, _ = postprocess_prediction_frame(meta, model_name)
             if 'image' in meta:
                 meta.pop('image')
 

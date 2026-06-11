@@ -63,6 +63,7 @@ from vlmeval.smp import (MMBenchOfficialServer, build_eval_id, collect_run_bench
                          get_pred_file_path, githash, is_prediction_complete, listinstr, load,
                          load_env, prepare_reuse_files, proxy_set, setup_logger, timestr,
                          upsert_dataset_status, upsert_run_status)
+from vlmeval.utils.prediction_postprocess import postprocess_prediction_file
 from vlmeval.utils.result_transfer import MMMU_result_transfer, MMTBench_result_transfer
 
 logger = get_logger(__name__)
@@ -765,6 +766,7 @@ def run_local_mode(args):
                             dataset_name=dataset_name,
                             status='eval',
                         )
+                        postprocess_prediction_file(result_file, model_name, logger=logger)
                     # Prepare Submission Files for MMMU_TEST AND MMT-Bench_ALL
                     if dataset_name in ['MMMU_TEST']:
                         result_json = MMMU_result_transfer(result_file)

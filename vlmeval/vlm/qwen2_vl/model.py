@@ -11,6 +11,8 @@ from transformers import StoppingCriteria
 
 from vlmeval.dataset import DATASET_MODALITY
 from vlmeval.smp import get_cache_path, get_gpu_memory, listinstr
+from vlmeval.utils.answer_extraction import extract_final_answer_content
+from vlmeval.utils.sot_crop import crop_sot_token, extract_sot_tokens
 from ..base import BaseModel
 from .prompt import Qwen2VLPromptMixin
 
@@ -194,6 +196,12 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
         post_process: bool = False,  # if True, will try to only extract stuff in the last \boxed{}.
         verbose: bool = False,
         use_audio_in_video: bool = False,
+        sot_crop_tool: bool = False,
+        sot_crop_max_rounds: int = 2,
+        sot_crop_output_dir: str | None = None,
+        chartqapro_raw_prompt: bool = False,
+        docvqa_raw_prompt: bool = False,
+        raw_prompt_datasets=None,
         **kwargs,
     ):
         super().__init__(use_custom_prompt=use_custom_prompt)
@@ -214,6 +222,18 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
         self.system_prompt = system_prompt
         self.verbose = verbose
         self.post_process = post_process
+        self.sot_crop_tool = sot_crop_tool
+        self.sot_crop_max_rounds = sot_crop_max_rounds
+        self.sot_crop_output_dir = sot_crop_output_dir
+        self.chartqapro_raw_prompt = chartqapro_raw_prompt
+        self.docvqa_raw_prompt = docvqa_raw_prompt
+        if raw_prompt_datasets is None:
+            raw_prompt_datasets = set()
+        elif isinstance(raw_prompt_datasets, str):
+            raw_prompt_datasets = {raw_prompt_datasets}
+        else:
+            raw_prompt_datasets = set(raw_prompt_datasets)
+        self.raw_prompt_datasets = raw_prompt_datasets
         self.fps = kwargs.pop('fps', 2)
         self.nframe = kwargs.pop('nframe', 128)
         if self.fps is None and self.nframe is None:
@@ -456,7 +476,7 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
                 raise ValueError(f"Invalid message type: {s['type']}, {s}")
         return content
 
-    def generate_inner_transformers(self, message, dataset=None):
+    def _generate_from_messages_transformers(self, messages, dataset=None, stop_strings=None):
         if listinstr(['omni'], self.model_path.lower()):
             try:
                 from qwen_omni_utils import process_mm_info
@@ -470,10 +490,6 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
                 logging.critical("qwen_vl_utils not found, please install it via 'pip install qwen-vl-utils'")  # noqa: E501
                 raise err
 
-        messages = []
-        if self.system_prompt is not None:
-            messages.append({'role': 'system', 'content': self.system_prompt})
-        messages.append({'role': 'user', 'content': self._prepare_content(message, dataset=dataset)})
         if self.verbose:
             print(f'\033[31m{messages}\033[0m')
 
@@ -486,12 +502,17 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
             inputs = self.processor(text=text, images=images, videos=videos, padding=True, return_tensors='pt')  # noqa: E501
         inputs = inputs.to('cuda')
 
+        generate_kwargs = dict(self.generate_kwargs)
         if listinstr(['omni'], self.model_path.lower()):
-            self.generate_kwargs['use_audio_in_video'] = self.use_audio_in_video
-            self.generate_kwargs['return_audio'] = False
+            generate_kwargs['use_audio_in_video'] = self.use_audio_in_video
+            generate_kwargs['return_audio'] = False
+        if stop_strings:
+            generate_kwargs['stopping_criteria'] = [
+                KeywordsStoppingCriteria(stop_strings, self.processor.tokenizer, inputs.input_ids)
+            ]
         generated_ids = self.model.generate(
             **inputs,
-            **self.generate_kwargs,
+            **generate_kwargs,
         )
         generated_ids = [
             output_ids[len(input_ids):] for input_ids, output_ids in zip(inputs.input_ids, generated_ids)
@@ -500,6 +521,11 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
             generated_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
         response = out[0]
+        if self.verbose:
+            print(f'\033[32m{response}\033[0m')
+        return response
+
+    def _post_process_response(self, response):
         if self.post_process:
             resp = response.split('\\boxed{')[-1]
             lt = len(resp)
@@ -517,10 +543,99 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
                     break
             if end is not None:
                 response = resp[:end]
-
-        if self.verbose:
-            print(f'\033[32m{response}\033[0m')
         return response
+
+    def _first_image_path(self, message):
+        for item in message:
+            if item.get('type') == 'image':
+                return item.get('value')
+        return None
+
+    def generate_inner_with_sot_crop_tool(self, message, dataset=None):
+        source_image = self._first_image_path(message)
+        if source_image is None:
+            return self.generate_inner_transformers(message, dataset=dataset)
+
+        messages = []
+        if self.system_prompt is not None:
+            messages.append({'role': 'system', 'content': self.system_prompt})
+        messages.append({'role': 'user', 'content': self._prepare_content(message, dataset=dataset)})
+
+        used_tokens = set()
+        crop_records = []
+        assistant_responses = []
+        last_response = ''
+
+        for round_idx in range(max(1, self.sot_crop_max_rounds + 1)):
+            stop_strings = ['<eot>'] if round_idx < self.sot_crop_max_rounds else None
+            response = self._generate_from_messages_transformers(
+                messages, dataset=dataset, stop_strings=stop_strings
+            )
+            if stop_strings and '<sot>' in response and '<eot>' not in response:
+                response += '<eot>'
+            last_response = response
+            assistant_responses.append(response)
+
+            tokens = [token for token in extract_sot_tokens(response) if token not in used_tokens]
+            if not tokens or round_idx >= self.sot_crop_max_rounds:
+                break
+
+            token = tokens[-1]
+            try:
+                crop_path, crop_info = crop_sot_token(source_image, token, self.sot_crop_output_dir)
+            except Exception as err:
+                warnings.warn(f'Failed to execute SOT crop tool for token {token}: {type(err).__name__}: {err}')
+                break
+
+            used_tokens.add(token)
+            crop_records.append(crop_info)
+            messages.append({
+                'role': 'assistant',
+                'content': self._prepare_content(
+                    [
+                        {'type': 'text', 'value': response},
+                        {'type': 'image', 'value': crop_path},
+                    ],
+                    dataset=dataset,
+                ),
+            })
+
+        final_response = self._post_process_response(last_response)
+        full_response = '\n'.join(x for x in assistant_responses if x).strip() or final_response
+        serializable_messages = []
+        for msg in messages:
+            content = msg.get('content')
+            if isinstance(content, list):
+                pieces = []
+                for item in content:
+                    if item.get('type') == 'text':
+                        pieces.append(item.get('text', ''))
+                    elif item.get('type') == 'image':
+                        pieces.append('<image>')
+                content = ''.join(pieces)
+            serializable_messages.append({'role': msg.get('role'), 'content': content})
+        trajectory = {
+            'messages': messages,
+            'llamafactory_style': {
+                'messages': serializable_messages,
+                'images': [source_image] + [record['crop_image'] for record in crop_records],
+            },
+            'images': [source_image] + [record['crop_image'] for record in crop_records],
+            'sot_crop_records': crop_records,
+            'final_text': final_response,
+            'full_text': full_response,
+            'prediction': extract_final_answer_content(final_response),
+            'tool_executed': bool(crop_records),
+        }
+        return {'prediction': full_response, 'extra_records': trajectory}
+
+    def generate_inner_transformers(self, message, dataset=None):
+        messages = []
+        if self.system_prompt is not None:
+            messages.append({'role': 'system', 'content': self.system_prompt})
+        messages.append({'role': 'user', 'content': self._prepare_content(message, dataset=dataset)})
+        response = self._generate_from_messages_transformers(messages, dataset=dataset)
+        return self._post_process_response(response)
 
     def generate_inner_lmdeploy(self, message, dataset=None):
         from lmdeploy import GenerationConfig
@@ -634,6 +749,10 @@ class Qwen2VLChat(Qwen2VLPromptMixin, BaseModel):
         return generated_text
 
     def generate_inner(self, message, dataset=None):
+        if self.sot_crop_tool and not self.use_vllm and not self.use_lmdeploy:
+            return self.generate_inner_with_sot_crop_tool(message, dataset=dataset)
+        if self.sot_crop_tool and (self.use_vllm or self.use_lmdeploy):
+            warnings.warn('sot_crop_tool is only implemented for transformers backend; falling back to normal generation.')
         if self.use_vllm:
             return self.generate_inner_vllm(message, dataset=dataset)
         elif self.use_lmdeploy:

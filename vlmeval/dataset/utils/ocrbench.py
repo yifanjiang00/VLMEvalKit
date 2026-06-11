@@ -1,6 +1,7 @@
 from tqdm import tqdm
 
 from vlmeval.smp import dump, get_intermediate_file_path, get_logger, load
+from .answer_extraction import extract_answer_tag_content
 
 logger = get_logger(__name__)
 
@@ -23,7 +24,7 @@ def OCRBench_eval(eval_file):
     lines = [data.iloc[i] for i in range(lt)]
     for i in tqdm(range(len(lines))):
         line = lines[i]
-        predict = str(line['prediction'])
+        predict = extract_answer_tag_content(line['prediction'])
         answers = eval(line['answer'])
         category = line['category']
         if category == 'Handwritten Mathematical Expression Recognition':

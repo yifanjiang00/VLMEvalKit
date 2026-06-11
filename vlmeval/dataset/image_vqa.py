@@ -22,6 +22,7 @@ from vlmeval.smp import (LMUDataRoot, d2df, decode_base64_to_image_file, downloa
 from ..utils import track_progress_rich
 from .image_base import ImageBaseDataset
 from .utils import DEBUG_MESSAGE, build_judge
+from .utils.answer_extraction import extract_answer_tag_content
 from .utils.vqa_eval import istype
 
 
@@ -525,7 +526,7 @@ class OCRBench(ImageBaseDataset):
         lines = [data.iloc[i] for i in range(lt)]
         for i in tqdm(range(len(lines))):
             line = lines[i]
-            predict = str(line['prediction'])
+            predict = extract_answer_tag_content(line['prediction'])
             answers = eval(line['answer'])
             category = line['category']
             if category == 'Handwritten Mathematical Expression Recognition':
